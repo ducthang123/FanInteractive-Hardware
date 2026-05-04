@@ -1,0 +1,78 @@
+#include "I2Cdev.h"
+#include "MPU6050.h"
+#include "Wire.h"
+
+MPU6050 mpu;
+
+// ====== TINH CHỈNH Ở ĐÂY ======
+const float DECAY_RATE   = 0.94;  // Gió tắt vừa phải khi ngừng vẫy
+const float ACCUMULATION = 30.0;  // Mỗi cú vẫy cộng bao nhiêu (tăng = vẫy ít cú đã mạnh)
+const float SENSITIVITY  = 0.5;   // Biên độ lớn 1 phát vẫn nhảy được
+const float NOISE_GATE   = 12.0;  // Lọc nhiễu đứng yên
+const float SWING_GATE   = 18.0;  // Ngưỡng nhận ra "đang trong cú vẫy" — thấp hơn cũ
+const float MAX_VALUE    = 200.0;
+
+float currentWind = 0;
+bool  wasSwinging = false;
+long  gxOffset    = 0;
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin();
+  mpu.initialize();
+  if (!mpu.testConnection()) while (1);
+
+  // Calibration — giữ yên sensor 1 giây khi khởi động
+  long sum = 0;
+  for (int i = 0; i < 300; i++) {
+    int16_t gx, gy, gz;
+    mpu.getRotation(&gx, &gy, &gz);
+    sum += gx;
+    delay(3);
+  }
+  gxOffset = sum / 300;
+}
+
+void loop() {
+  static unsigned long lastTime = 0;
+  unsigned long now = millis();
+  if (now - lastTime < 10) return;
+  lastTime = now;
+
+  int16_t gx, gy, gz;
+  mpu.getRotation(&gx, &gy, &gz);
+
+  // 1. Đọc gyro, trừ drift
+  float gyroRate = abs((gx - gxOffset) / 131.0);
+  if (gyroRate < NOISE_GATE) gyroRate = 0;
+
+  bool isSwingingNow = (gyroRate >= SWING_GATE); // Ngưỡng thấp hơn → bắt biên độ nhỏ
+
+  // 2. Decay trước
+  currentWind *= DECAY_RATE;
+
+  // 3. Biên độ: vẫy mạnh 1 phát vẫn nhảy lên được
+  float force = gyroRate * SENSITIVITY;
+  if (force > currentWind) {
+    currentWind = force;
+  }
+
+  // 4. Tốc độ: mỗi cú vẫy mới = +ACCUMULATION
+  // Rising edge: frame trước không vẫy, frame này có vẫy
+  if (isSwingingNow && !wasSwinging) {
+    currentWind += ACCUMULATION;
+  }
+  wasSwinging = isSwingingNow;
+
+  // 5. Clamp
+  currentWind = constrain(currentWind, 0.0, MAX_VALUE);
+
+  // 6. Normalize + Curve
+  float output = currentWind / MAX_VALUE;
+  float finalWind = output * output;
+
+  // 7. Output
+  Serial.print("Raw_Gyro:"); Serial.print(gyroRate);
+  Serial.print(",");
+  Serial.print("Wind_Power:"); Serial.println(finalWind * 100);
+}
